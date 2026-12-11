@@ -5,8 +5,11 @@ import {
   executionForAgent,
   normalizeSessions,
   readRosterPages,
+  SESSION_HOST_LIMIT,
+  SESSION_PAGE_SIZE,
   SessionRosterCache,
   type RosterAgentEntry,
+  type RosterPageRequest,
 } from "../client/session-roster.ts";
 
 const firstObservation = "2026-11-12T00:00:00.000Z";
@@ -109,12 +112,162 @@ test("reads all pages up to the per-host cap and explicitly marks truncation", a
   assert.equal(result.truncated, true);
 });
 
+test("follows productive short pages in order and reduces the request limit near the cap", async () => {
+  const entries = Array.from({ length: 14 }, (_, index) => `entry-${index}`);
+  const cap = SESSION_PAGE_SIZE + 5;
+  const calls: RosterPageRequest[] = [];
+  const result = await readRosterPages(async (request) => {
+    calls.push(request);
+    const offset = Number(request.cursor ?? 0);
+    const hasMore = offset + 1 < entries.length;
+    return {
+      entries: [entries[offset]],
+      pageInfo: { hasMore, nextCursor: hasMore ? String(offset + 1) : null },
+    };
+  }, cap);
+
+  assert.deepEqual(result, { entries, truncated: false });
+  assert.deepEqual(calls, entries.map((_, offset) => ({
+    limit: Math.min(SESSION_PAGE_SIZE, cap - offset),
+    ...(offset > 0 ? { cursor: String(offset) } : {}),
+  })));
+});
+
+for (const hasMore of [false, true]) {
+  test(`an exact-cap short-page result is ${hasMore ? "truncated when more entries remain" : "complete on the final page"}`, async () => {
+    const calls: RosterPageRequest[] = [];
+    const result = await readRosterPages(async (request) => {
+      calls.push(request);
+      return request.cursor === undefined
+        ? { entries: ["first"], pageInfo: { hasMore: true, nextCursor: "next" } }
+        : { entries: ["second", "third"], pageInfo: { hasMore, nextCursor: hasMore ? "remaining" : null } };
+    }, 3);
+
+    assert.deepEqual(result, { entries: ["first", "second", "third"], truncated: hasMore });
+    assert.deepEqual(calls, [{ limit: 3 }, { limit: 2, cursor: "next" }]);
+  });
+}
+
+test("a terminal page that exceeds the remaining limit returns only the prefix", async () => {
+  const result = await readRosterPages(async ({ cursor }) => cursor === undefined
+    ? { entries: ["first"], pageInfo: { hasMore: true, nextCursor: "next" } }
+    : { entries: ["second", "third"], pageInfo: { hasMore: false, nextCursor: null } }, 2);
+
+  assert.deepEqual(result, { entries: ["first", "second"], truncated: true });
+});
+
+test("a zero limit does not read the directory", async () => {
+  const result = await readRosterPages(async () => assert.fail("unexpected directory read"), 0);
+  assert.deepEqual(result, { entries: [], truncated: true });
+});
+
+test("productive pages reset the limit on consecutive empty pages", async () => {
+  const calls: (string | undefined)[] = [];
+  const result = await readRosterPages(async ({ cursor }) => {
+    calls.push(cursor);
+    const offset = Number(cursor ?? 0);
+    return {
+      entries: offset === 9 ? ["first"] : offset === 19 ? ["second"] : [],
+      pageInfo: { hasMore: offset < 20, nextCursor: offset < 20 ? String(offset + 1) : null },
+    };
+  });
+
+  assert.deepEqual(result, { entries: ["first", "second"], truncated: false });
+  assert.deepEqual(calls, [undefined, ...Array.from({ length: 20 }, (_, index) => String(index + 1))]);
+});
+
+test("an advancing all-empty stream stops after ten pages", async () => {
+  let calls = 0;
+  const result = await readRosterPages(async () => {
+    calls += 1;
+    assert.ok(calls <= 10, "read past the empty-page limit");
+    return { entries: [], pageInfo: { hasMore: true, nextCursor: String(calls) } };
+  });
+
+  assert.deepEqual(result, { entries: [], truncated: true });
+  assert.equal(calls, 10);
+});
+
 test("a broken cursor fails instead of repeatedly reading or pretending the list is complete", async () => {
   await assert.rejects(readRosterPages(async () => ({
     entries: [entry("a")],
     pageInfo: { hasMore: true, nextCursor: "unchanged" },
   })), /페이지 정보/);
 });
+
+for (const invalidCursor of [null, "1"]) {
+  test(`empty pages reject ${invalidCursor === null ? "a missing" : "a cyclic"} continuation cursor`, async () => {
+    let calls = 0;
+    await assert.rejects(readRosterPages(async () => {
+      calls += 1;
+      return {
+        entries: [],
+        pageInfo: { hasMore: true, nextCursor: calls === 10 ? invalidCursor : String(calls) },
+      };
+    }), /페이지 정보/);
+    assert.equal(calls, 10);
+  });
+}
+
+test("host collection follows both directories far enough to filter a late archived workspace", async () => {
+  const directorySize = 13;
+  async function readShortPage<T>({ cursor }: RosterPageRequest, entries: T[]) {
+    const offset = Number(cursor ?? 0);
+    const hasMore = offset + 1 < entries.length;
+    return {
+      entries: [entries[offset]],
+      pageInfo: { hasMore, nextCursor: hasMore ? String(offset + 1) : null },
+    };
+  }
+  const agents = Array.from({ length: directorySize }, (_, index) => entry(`agent-${index}`, {
+    workspaceId: index === 0 ? "workspace-11" : `workspace-${index}`,
+  }));
+  const workspaces = Array.from({ length: directorySize }, (_, index) => ({
+    id: `workspace-${index}`,
+    ...(index === 11 ? { archivedAt: firstObservation } : {}),
+  }));
+  const result = await collectHostSessions({
+    agents: (request) => readShortPage(request, agents),
+    workspaces: (request) => readShortPage(request, workspaces),
+  }, host, firstObservation);
+
+  assert.deepEqual(result.sessions.map((session) => session.agentId), [
+    "agent-1", "agent-2", "agent-3", "agent-4", "agent-5", "agent-6",
+    "agent-7", "agent-8", "agent-9", "agent-10", "agent-12",
+  ]);
+  assert.equal(result.truncated, false);
+});
+
+for (const directory of ["agents", "workspaces"] as const) {
+  test(`host collection reports truncation when the ${directory} directory reaches the cap`, async () => {
+    const shortPageSize = 50;
+    const offsets: number[] = [];
+    const continuingDirectory = async <T>(request: RosterPageRequest, makeEntry: (index: number) => T) => {
+      const offset = Number(request.cursor ?? 0);
+      offsets.push(offset);
+      const count = Math.min(shortPageSize, request.limit);
+      return {
+        entries: Array.from({ length: count }, (_, index) => makeEntry(offset + index)),
+        pageInfo: { hasMore: true, nextCursor: String(offset + count) },
+      };
+    };
+    const result = await collectHostSessions({
+      agents: (request) => directory === "agents"
+        ? continuingDirectory(request, (index) => entry(`agent-${index}`))
+        : Promise.resolve({ entries: [entry("agent-0")], pageInfo: { hasMore: false, nextCursor: null } }),
+      workspaces: (request) => directory === "workspaces"
+        ? continuingDirectory(request, (index) => ({ id: `workspace-${index}` }))
+        : Promise.resolve({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+    }, host, firstObservation);
+
+    const count = directory === "agents" ? SESSION_HOST_LIMIT : 1;
+    assert.deepEqual(result.sessions.map((session) => session.agentId),
+      Array.from({ length: count }, (_, index) => `agent-${index}`));
+    assert.deepEqual(offsets, Array.from({ length: Math.ceil(SESSION_HOST_LIMIT / shortPageSize) },
+      (_, index) => index * shortPageSize));
+    assert.equal(result.truncated, true);
+  });
+}
 
 test("partial host reads are not returned as a successful replacement", async () => {
   await assert.rejects(collectHostSessions({

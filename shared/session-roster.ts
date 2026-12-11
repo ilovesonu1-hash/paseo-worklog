@@ -2,6 +2,7 @@ import { sessionKey, type SessionSnapshot } from "./model.ts";
 
 export const SESSION_PAGE_SIZE = 200;
 export const SESSION_HOST_LIMIT = 2000;
+const MAX_CONSECUTIVE_EMPTY_PAGES = 10;
 const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 
 export interface RosterHost {
@@ -121,7 +122,7 @@ export function normalizeSessions(
   return sessions;
 }
 
-/** Follow the server cursor, with a bounded page budget even for malformed empty pages. */
+/** Follow the server cursor until the directory ends, the cap is reached, or too many pages are empty. */
 export async function readRosterPages<T>(
   read: (page: RosterPageRequest) => Promise<RosterPage<T>>,
   limit = SESSION_HOST_LIMIT,
@@ -129,10 +130,10 @@ export async function readRosterPages<T>(
   const entries: T[] = [];
   const cursors = new Set<string>();
   let cursor: string | undefined;
-  const pageBudget = Math.ceil(limit / SESSION_PAGE_SIZE);
-  for (let pageNumber = 0; pageNumber < pageBudget; pageNumber += 1) {
-    const page = await read({ limit: Math.min(SESSION_PAGE_SIZE, limit - entries.length), ...(cursor ? { cursor } : {}) });
+  let consecutiveEmptyPages = 0;
+  while (entries.length < limit) {
     const remaining = limit - entries.length;
+    const page = await read({ limit: Math.min(SESSION_PAGE_SIZE, remaining), ...(cursor ? { cursor } : {}) });
     entries.push(...page.entries.slice(0, remaining));
     if (page.entries.length > remaining) return { entries, truncated: true };
     if (!page.pageInfo.hasMore) return { entries, truncated: false };
@@ -141,6 +142,8 @@ export async function readRosterPages<T>(
     if (!next || cursors.has(next)) throw new Error("세션 목록의 페이지 정보가 올바르지 않습니다.");
     cursors.add(next);
     cursor = next;
+    consecutiveEmptyPages = page.entries.length === 0 ? consecutiveEmptyPages + 1 : 0;
+    if (consecutiveEmptyPages >= MAX_CONSECUTIVE_EMPTY_PAGES) break;
   }
   return { entries, truncated: true };
 }
